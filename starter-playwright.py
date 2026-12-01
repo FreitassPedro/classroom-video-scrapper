@@ -35,7 +35,7 @@ class Config:
     # Arquivos e pastas
     extension_dir: Path = BASE_DIR / "Classroom-extesion"
     urls_file: Path = BASE_DIR / "urls_classroom.txt"
-    downloads_dir: Path = Path.home() / "Downloads"
+    downloads_dir: Path = BASE_DIR / "downloads"
 
     # Conexão com o Google Chrome normal (chrome://inspect/#remote-debugging)
     cdp_url: str = os.environ.get("CHROME_CDP_URL", "http://127.0.0.1:9222")
