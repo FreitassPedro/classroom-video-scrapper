@@ -1,23 +1,41 @@
+// ============================================================================
+// CONFIGURAÇÕES E ESTADO GLOBAL DO SERVICE WORKER
+// ============================================================================
+const MAX_CONCURRENT_DOWNLOADS = 3;
+const CAPTURE_URL_PREFIX = 'https://workspacevideo-pa.clients6.google.com';
+const DRIVE_URL_PREFIX = 'https://drive.google.com/';
+const STORAGE_KEY_REQUESTS = 'capturedRequests';
+const STORAGE_KEY_PROGRESS = 'downloadProgress';
+const INTERRUPTED_EXPIRY_MS = 24 * 60 * 60 * 1000;
+
+const ACTIVE_STATUSES = new Set(['starting', 'downloading', 'paused']);
+
 let capturedRequests = {};
+let downloadProgress = {};
 let pollingTimers = {};
 let autoPopupCount = {};
 let extensionEnabled = false;
-let downloadProgress = {};
+let autoDownloadEnabled = false;
+
 const pendingTabs = new Set();
 const attachedTabs = new Set();
 
-const MAX_CONCURRENT_DOWNLOADS = 3;
+function isActiveStatus(status) {
+    return ACTIVE_STATUSES.has(status);
+}
 
-const STORAGE_KEY_REQUESTS = 'capturedRequests';
-const STORAGE_KEY_PROGRESS = 'downloadProgress';
+function isProtectedStatus(status) {
+    return isActiveStatus(status) || status === 'completed';
+}
 
-let autoDownloadEnabled = false;
-
+// ============================================================================
+// PERSISTÊNCIA E DEDUPLICAÇÃO DE ESTADO
+// ============================================================================
 function countActiveDownloads() {
     let count = 0;
     for (const rid in downloadProgress) {
-        const st = downloadProgress[rid] && downloadProgress[rid].status;
-        if (st === 'starting' || st === 'downloading' || st === 'paused') {
+        const entry = downloadProgress[rid];
+        if (entry && isActiveStatus(entry.status)) {
             count++;
         }
     }
@@ -33,6 +51,40 @@ function persistState() {
     } catch (e) { }
 }
 
+function dedupePersistedRequests() {
+    const seen = {};
+    const toDelete = [];
+
+    for (const rid in capturedRequests) {
+        const req = capturedRequests[rid];
+        if (!req.videoTitle || !req.lastItagUrl) continue;
+
+        const key = `${req.videoTitle}||${req.lastItagUrl}`;
+        if (!seen[key]) {
+            seen[key] = rid;
+            continue;
+        }
+
+        const keepRid = seen[key];
+        const keepProgress = downloadProgress[keepRid];
+        const dropProgress = downloadProgress[rid];
+        const keepActive = keepProgress && isProtectedStatus(keepProgress.status);
+
+        if (!keepActive && dropProgress && !keepProgress) {
+            downloadProgress[keepRid] = dropProgress;
+        }
+        if (dropProgress) {
+            delete downloadProgress[rid];
+        }
+        toDelete.push(rid);
+    }
+
+    toDelete.forEach(rid => delete capturedRequests[rid]);
+    if (toDelete.length > 0) {
+        persistState();
+    }
+}
+
 function loadPersistedState(callback) {
     chrome.storage.local.get([STORAGE_KEY_REQUESTS, STORAGE_KEY_PROGRESS], (result) => {
         if (result[STORAGE_KEY_REQUESTS]) {
@@ -40,80 +92,20 @@ function loadPersistedState(callback) {
         }
         if (result[STORAGE_KEY_PROGRESS]) {
             const now = Date.now();
-            Object.keys(result[STORAGE_KEY_PROGRESS]).forEach(rid => {
-                const p = result[STORAGE_KEY_PROGRESS][rid];
-                if (p && (p.status === 'starting' || p.status === 'downloading' || p.status === 'paused')) {
-                    if (p.lastUpdated && (now - p.lastUpdated) < 24 * 60 * 60 * 1000) {
-                        p.status = 'interrupted';
-                        p.error = 'Service worker restarted during download. Click Retry to restart.';
+            Object.entries(result[STORAGE_KEY_PROGRESS]).forEach(([rid, progress]) => {
+                if (progress && isActiveStatus(progress.status)) {
+                    if (progress.lastUpdated && (now - progress.lastUpdated) < INTERRUPTED_EXPIRY_MS) {
+                        progress.status = 'interrupted';
+                        progress.error = 'Service worker restarted during download. Click Retry to restart.';
                     }
                 }
-                downloadProgress[rid] = p;
+                downloadProgress[rid] = progress;
             });
         }
 
         dedupePersistedRequests();
-
         if (callback) callback();
     });
-}
-
-function resumePendingDownloads() {
-    if (!autoDownloadEnabled) return;
-    const activeCount = countActiveDownloads();
-    if (activeCount >= MAX_CONCURRENT_DOWNLOADS) return;
-
-    // Procura requests capturados que ainda não têm progresso ativo
-    for (const rid in capturedRequests) {
-        const req = capturedRequests[rid];
-        if (!req.lastItagUrl || !req.videoTitle) continue;
-        const p = downloadProgress[rid];
-        if (p && (p.status === 'starting' || p.status === 'downloading' ||
-            p.status === 'paused' || p.status === 'completed')) {
-            continue;
-        }
-        // Tenta disparar; se atingir o limite, para
-        const result = triggerDownloadForRequest(rid);
-        if (result.limitReached) break;
-    }
-}
-
-function dedupePersistedRequests() {
-    const seen = {};
-    const toDelete = [];
-    for (const rid in capturedRequests) {
-        const req = capturedRequests[rid];
-        if (!req.videoTitle || !req.lastItagUrl) continue;
-        const key = req.videoTitle + '||' + req.lastItagUrl;
-        if (seen[key]) {
-            const keepRid = seen[key];
-            const keepProgress = downloadProgress[keepRid];
-            const dropProgress = downloadProgress[rid];
-            const keepActive = keepProgress && (
-                keepProgress.status === 'starting' ||
-                keepProgress.status === 'downloading' ||
-                keepProgress.status === 'paused' ||
-                keepProgress.status === 'completed'
-            );
-            if (keepActive) {
-                toDelete.push(rid);
-                if (dropProgress) delete downloadProgress[rid];
-            } else if (dropProgress && !keepProgress) {
-                downloadProgress[keepRid] = dropProgress;
-                delete downloadProgress[rid];
-                toDelete.push(rid);
-            } else {
-                toDelete.push(rid);
-                if (dropProgress) delete downloadProgress[rid];
-            }
-        } else {
-            seen[key] = rid;
-        }
-    }
-    toDelete.forEach(rid => delete capturedRequests[rid]);
-    if (toDelete.length > 0) {
-        persistState();
-    }
 }
 
 chrome.storage.local.get(['extensionEnabled', 'autoDownloadEnabled'], (result) => {
@@ -122,6 +114,9 @@ chrome.storage.local.get(['extensionEnabled', 'autoDownloadEnabled'], (result) =
     loadPersistedState();
 });
 
+// ============================================================================
+// CONTROLE E DISPARO DE DOWNLOADS
+// ============================================================================
 function triggerDownloadForRequest(requestId) {
     const req = capturedRequests[requestId];
     if (!req || !req.lastItagUrl) {
@@ -129,15 +124,14 @@ function triggerDownloadForRequest(requestId) {
     }
 
     const existing = downloadProgress[requestId];
-    if (existing && (existing.status === 'starting' || existing.status === 'downloading' || existing.status === 'paused')) {
+    if (existing && isActiveStatus(existing.status)) {
         return { success: false, error: 'Download already in progress.' };
     }
 
-    const activeCount = countActiveDownloads();
-    if (activeCount >= MAX_CONCURRENT_DOWNLOADS) {
+    if (countActiveDownloads() >= MAX_CONCURRENT_DOWNLOADS) {
         return {
             success: false,
-            error: 'Maximum ' + MAX_CONCURRENT_DOWNLOADS + ' concurrent downloads.',
+            error: `Maximum ${MAX_CONCURRENT_DOWNLOADS} concurrent downloads.`,
             limitReached: true
         };
     }
@@ -159,147 +153,179 @@ function triggerDownloadForRequest(requestId) {
         func: chunkedDownloadFn,
         args: [req.lastItagUrl, req.videoTitle, requestId]
     }).catch(err => {
-        const p = downloadProgress[requestId] || {};
-        p.status = 'error';
-        p.error = (err && err.message) ? err.message : String(err);
-        p.lastUpdated = Date.now();
-        downloadProgress[requestId] = p;
+        const entry = downloadProgress[requestId] || {};
+        entry.status = 'error';
+        entry.error = (err && err.message) ? err.message : String(err);
+        entry.lastUpdated = Date.now();
+        downloadProgress[requestId] = entry;
         persistState();
     });
 
     return { success: true };
 }
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (message.type === "setEnabled") {
-        extensionEnabled = message.enabled;
-        chrome.storage.local.set({ extensionEnabled: extensionEnabled });
+function resumePendingDownloads() {
+    if (!autoDownloadEnabled) return;
+    if (countActiveDownloads() >= MAX_CONCURRENT_DOWNLOADS) return;
 
-        if (message.enabled) {
-            chrome.tabs.get(message.tabId, (tab) => {
-                if (chrome.runtime.lastError || !tab) {
-                    sendResponse({ success: false });
-                    return;
-                }
-                if (tab.url && tab.url.includes("drive.google.com")) {
-                    startAutoCaptureForTab(message.tabId);
-                    pendingTabs.add(message.tabId);
-                    sendResponse({ success: true, isDriveTab: true });
-                } else {
-                    sendResponse({ success: true, isDriveTab: false });
-                }
-            });
-            return true;
-        } else {
-            autoPopupCount = {};
-            pendingTabs.clear();
-            Object.keys(pollingTimers).forEach(tabId => {
-                cleanupTabDebugger(Number(tabId));
-            });
-            sendResponse({ success: true });
-        }
-        return true;
-    }
-    if (message.type === "setAutoDownload") {
-        autoDownloadEnabled = message.enabled;
-        chrome.storage.local.set({ autoDownloadEnabled: autoDownloadEnabled });
-        sendResponse({ success: true });
-        return;
-    }
-
-    if (message.type === "getRequests") {
-        sendResponse({ requests: capturedRequests });
-        return;
-    }
-
-    if (message.type === "getProgress") {
-        sendResponse({ progress: downloadProgress });
-        return;
-    }
-
-    if (message.type === "startDownload") {
-        const result = triggerDownloadForRequest(message.requestId);
-        sendResponse(result);
-        return;
-    }
-
-    if (message.type === 'pauseDownload' ||
-        message.type === 'resumeDownload' ||
-        message.type === 'cancelDownload') {
-
-        const rid = message.requestId;
+    for (const rid in capturedRequests) {
         const req = capturedRequests[rid];
+        if (!req.lastItagUrl || !req.videoTitle) continue;
 
-        if (downloadProgress[rid]) {
-            if (message.type === 'pauseDownload') {
-                downloadProgress[rid].status = 'paused';
-            } else if (message.type === 'resumeDownload') {
-                downloadProgress[rid].status = 'downloading';
-            } else if (message.type === 'cancelDownload') {
-                downloadProgress[rid].status = 'cancelled';
-            }
-            downloadProgress[rid].lastUpdated = Date.now();
-            persistState();
-        }
+        const progress = downloadProgress[rid];
+        if (progress && isProtectedStatus(progress.status)) continue;
 
-        if (req && req.tabId) {
-            try {
-                chrome.tabs.sendMessage(req.tabId, {
-                    type: message.type,
-                    requestId: rid
-                }, () => { void chrome.runtime.lastError; });
-            } catch (e) { }
-        }
+        const result = triggerDownloadForRequest(rid);
+        if (result.limitReached) break;
+    }
+}
+
+// ============================================================================
+// ROTEAMENTO DE MENSAGENS (POPUP / CONTENT / SCRIPT)
+// ============================================================================
+function handleSetEnabled(message, sendResponse) {
+    extensionEnabled = message.enabled;
+    chrome.storage.local.set({ extensionEnabled });
+
+    if (!message.enabled) {
+        autoPopupCount = {};
+        pendingTabs.clear();
+        Object.keys(pollingTimers).forEach(tabId => cleanupTabDebugger(Number(tabId)));
         sendResponse({ success: true });
-        return;
+        return false;
     }
 
-    if (message.type === "clearHistory") {
-        const activeRequestIds = new Set();
-        Object.keys(downloadProgress).forEach(rid => {
-            const st = downloadProgress[rid] && downloadProgress[rid].status;
-            if (st === 'starting' || st === 'downloading' || st === 'paused') {
-                activeRequestIds.add(rid);
-            } else {
-                delete downloadProgress[rid];
-            }
-        });
-
-        Object.keys(capturedRequests).forEach(rid => {
-            if (!activeRequestIds.has(rid)) {
-                delete capturedRequests[rid];
-            }
-        });
-
-        persistState();
-        sendResponse({ success: true });
-        return;
-    }
-
-    if (message.type === "downloadProgressUpdate") {
-        const rid = message.requestId;
-        if (!downloadProgress[rid]) {
-            downloadProgress[rid] = { status: 'starting', completed: 0, total: 0, percent: 0, error: null };
+    chrome.tabs.get(message.tabId, (tab) => {
+        if (chrome.runtime.lastError || !tab) {
+            sendResponse({ success: false });
+            return;
         }
-        if (message.status) downloadProgress[rid].status = message.status;
-        if (typeof message.completed === 'number') downloadProgress[rid].completed = message.completed;
-        if (typeof message.total === 'number') downloadProgress[rid].total = message.total;
-        if (typeof message.percent === 'number') downloadProgress[rid].percent = message.percent;
-        if (message.error !== undefined) downloadProgress[rid].error = message.error;
+        if (tab.url && tab.url.includes('drive.google.com')) {
+            startAutoCaptureForTab(message.tabId);
+            pendingTabs.add(message.tabId);
+            sendResponse({ success: true, isDriveTab: true });
+        } else {
+            sendResponse({ success: true, isDriveTab: false });
+        }
+    });
+    return true; // Mantém canal aberto para sendResponse assíncrono
+}
+
+function handleDownloadControl(message) {
+    const statusMap = {
+        pauseDownload: 'paused',
+        resumeDownload: 'downloading',
+        cancelDownload: 'cancelled'
+    };
+    const rid = message.requestId;
+    const req = capturedRequests[rid];
+
+    if (downloadProgress[rid]) {
+        downloadProgress[rid].status = statusMap[message.type];
         downloadProgress[rid].lastUpdated = Date.now();
         persistState();
-        if (message.status === 'completed' || message.status === 'error') {
-            setTimeout(resumePendingDownloads, 1000);
-        }
-        return;
     }
 
-    if (message.type === "showPopup") {
-        safeOpenPopup();
-        return;
+    if (req && req.tabId) {
+        try {
+            chrome.tabs.sendMessage(
+                req.tabId,
+                { type: message.type, requestId: rid },
+                () => { void chrome.runtime.lastError; }
+            );
+        } catch (e) { }
+    }
+}
+
+function handleClearHistory() {
+    const activeRequestIds = new Set();
+    Object.keys(downloadProgress).forEach(rid => {
+        const entry = downloadProgress[rid];
+        if (entry && isActiveStatus(entry.status)) {
+            activeRequestIds.add(rid);
+        } else {
+            delete downloadProgress[rid];
+        }
+    });
+
+    Object.keys(capturedRequests).forEach(rid => {
+        if (!activeRequestIds.has(rid)) {
+            delete capturedRequests[rid];
+        }
+    });
+
+    persistState();
+}
+
+function handleProgressUpdate(message) {
+    const rid = message.requestId;
+    if (!downloadProgress[rid]) {
+        downloadProgress[rid] = { status: 'starting', completed: 0, total: 0, percent: 0, error: null };
+    }
+
+    const entry = downloadProgress[rid];
+    if (message.status) entry.status = message.status;
+    if (typeof message.completed === 'number') entry.completed = message.completed;
+    if (typeof message.total === 'number') entry.total = message.total;
+    if (typeof message.percent === 'number') entry.percent = message.percent;
+    if (message.error !== undefined) entry.error = message.error;
+    entry.lastUpdated = Date.now();
+
+    persistState();
+
+    if (message.status === 'completed' || message.status === 'error') {
+        setTimeout(resumePendingDownloads, 1000);
+    }
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    switch (message.type) {
+        case 'setEnabled':
+            return handleSetEnabled(message, sendResponse);
+
+        case 'setAutoDownload':
+            autoDownloadEnabled = message.enabled;
+            chrome.storage.local.set({ autoDownloadEnabled });
+            sendResponse({ success: true });
+            return;
+
+        case 'getRequests':
+            sendResponse({ requests: capturedRequests });
+            return;
+
+        case 'getProgress':
+            sendResponse({ progress: downloadProgress });
+            return;
+
+        case 'startDownload':
+            sendResponse(triggerDownloadForRequest(message.requestId));
+            return;
+
+        case 'pauseDownload':
+        case 'resumeDownload':
+        case 'cancelDownload':
+            handleDownloadControl(message);
+            sendResponse({ success: true });
+            return;
+
+        case 'clearHistory':
+            handleClearHistory();
+            sendResponse({ success: true });
+            return;
+
+        case 'downloadProgressUpdate':
+            handleProgressUpdate(message);
+            return;
+
+        case 'showPopup':
+            safeOpenPopup();
+            return;
     }
 });
 
+// ============================================================================
+// CICLO DE VIDA DE ABAS E DEBUGGER CDP
+// ============================================================================
 function safeOpenPopup() {
     try {
         const result = chrome.action.openPopup();
@@ -307,9 +333,7 @@ function safeOpenPopup() {
             result.catch(() => { });
         } else if (typeof result === 'undefined') {
             try {
-                chrome.action.openPopup(() => {
-                    void chrome.runtime.lastError;
-                });
+                chrome.action.openPopup(() => { void chrome.runtime.lastError; });
             } catch (e) { }
         }
     } catch (e) { }
@@ -320,8 +344,7 @@ function cleanupTabDebugger(tabId) {
         clearInterval(pollingTimers[tabId]);
         delete pollingTimers[tabId];
     }
-    const debuggee = { tabId: tabId };
-    chrome.debugger.detach(debuggee, () => {
+    chrome.debugger.detach({ tabId }, () => {
         if (chrome.runtime.lastError) return;
     });
     pendingTabs.delete(tabId);
@@ -330,6 +353,7 @@ function cleanupTabDebugger(tabId) {
 
 function cleanupTabResources(tabId) {
     cleanupTabDebugger(tabId);
+
     const closedTabRequestIds = new Set();
     Object.keys(capturedRequests).forEach(requestId => {
         if (capturedRequests[requestId].tabId === tabId) {
@@ -337,16 +361,17 @@ function cleanupTabResources(tabId) {
             delete capturedRequests[requestId];
         }
     });
+
     Object.keys(downloadProgress).forEach(rid => {
         if (!closedTabRequestIds.has(rid)) return;
-        const p = downloadProgress[rid];
-        const st = p && p.status;
-        if (st === 'starting' || st === 'downloading' || st === 'paused') {
-            p.status = 'interrupted';
-            p.error = 'Tab was closed during download. Click Retry to restart.';
-            p.lastUpdated = Date.now();
+        const entry = downloadProgress[rid];
+        if (entry && isActiveStatus(entry.status)) {
+            entry.status = 'interrupted';
+            entry.error = 'Tab was closed during download. Click Retry to restart.';
+            entry.lastUpdated = Date.now();
         }
     });
+
     delete autoPopupCount[tabId];
     persistState();
 }
@@ -354,28 +379,26 @@ function cleanupTabResources(tabId) {
 function startAutoCaptureForTab(tabId) {
     cleanupTabDebugger(tabId);
 
-    const debuggee = { tabId: tabId };
-    chrome.debugger.attach(debuggee, "1.3", () => {
+    const debuggee = { tabId };
+    chrome.debugger.attach(debuggee, '1.3', () => {
         if (chrome.runtime.lastError) return;
         attachedTabs.add(tabId);
 
-        chrome.debugger.sendCommand(debuggee, "Network.enable", {}, () => {
+        chrome.debugger.sendCommand(debuggee, 'Network.enable', {}, () => {
             pollingTimers[tabId] = setInterval(() => {
                 if (!attachedTabs.has(tabId)) return;
 
-                let validRequests = [];
+                let validCount = 0;
                 for (const requestId in capturedRequests) {
                     const req = capturedRequests[requestId];
                     if (req.tabId === tabId && req.lastItagUrl && req.videoTitle) {
-                        validRequests.push(req);
+                        validCount++;
                     }
                 }
 
-                let currentCount = validRequests.length;
                 if (!autoPopupCount[tabId]) autoPopupCount[tabId] = 0;
-
-                if (currentCount > autoPopupCount[tabId]) {
-                    autoPopupCount[tabId] = currentCount;
+                if (validCount > autoPopupCount[tabId]) {
+                    autoPopupCount[tabId] = validCount;
                     safeOpenPopup();
                 }
             }, 1000);
@@ -384,24 +407,25 @@ function startAutoCaptureForTab(tabId) {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (changeInfo.status === "complete" && tab.url && tab.url.startsWith("https://drive.google.com/")) {
+    if (changeInfo.status === 'complete' && tab.url && tab.url.startsWith(DRIVE_URL_PREFIX)) {
         if (extensionEnabled || pendingTabs.has(tabId)) {
             if (!pollingTimers[tabId]) {
                 startAutoCaptureForTab(tabId);
             }
             pendingTabs.delete(tabId);
         }
-    } else if (changeInfo.url && !changeInfo.url.startsWith("https://drive.google.com/")) {
+    } else if (changeInfo.url && !changeInfo.url.startsWith(DRIVE_URL_PREFIX)) {
         if (pollingTimers[tabId]) {
             cleanupTabDebugger(tabId);
         }
     }
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-    cleanupTabResources(tabId);
-});
+chrome.tabs.onRemoved.addListener(cleanupTabResources);
 
+// ============================================================================
+// CAPTURA E ANÁLISE DE STREAMS DE VÍDEO
+// ============================================================================
 function findDuplicateRequest(videoTitle, lastItagUrl, excludeRequestId) {
     if (!videoTitle || !lastItagUrl) return null;
     for (const rid in capturedRequests) {
@@ -418,12 +442,139 @@ function findDuplicateByTitle(videoTitle, excludeRequestId) {
     if (!videoTitle) return null;
     for (const rid in capturedRequests) {
         if (rid === excludeRequestId) continue;
-        const req = capturedRequests[rid];
-        if (req.videoTitle === videoTitle) {
+        if (capturedRequests[rid].videoTitle === videoTitle) {
             return rid;
         }
     }
     return null;
+}
+
+function parseVideoResponse(body) {
+    const parsed = { title: null, url: null, quality: null, bitrate: null };
+    try {
+        const data = JSON.parse(body);
+        const fsd = data.mediaStreamingData && data.mediaStreamingData.formatStreamingData;
+        const transcodes = fsd && fsd.progressiveTranscodes;
+
+        if (transcodes && transcodes.length > 0) {
+            const best = transcodes[transcodes.length - 1];
+            const meta = best.transcodeMetadata || {};
+            const mimeType = meta.mimeType || '';
+
+            parsed.url = best.url;
+            if (mimeType.startsWith('audio/')) {
+                parsed.quality = 'AUDIO';
+            } else if (meta.height) {
+                parsed.quality = `${meta.height}p`;
+            } else if (meta.width) {
+                parsed.quality = `${meta.width}p`;
+            } else {
+                parsed.quality = '';
+            }
+
+            if (meta.maxContainerBitrate) {
+                parsed.bitrate = meta.maxContainerBitrate;
+            }
+        }
+
+        if (data.mediaMetadata && data.mediaMetadata.title) {
+            parsed.title = data.mediaMetadata.title;
+        }
+    } catch (e) { }
+    return parsed;
+}
+
+function applyMetadataToRequest(req, parsed) {
+    if (!req) return;
+    if (parsed.url) req.lastItagUrl = parsed.url;
+    if (parsed.quality !== null) req.quality = parsed.quality;
+    if (parsed.bitrate) req.bitrate = parsed.bitrate;
+    if (parsed.title) req.videoTitle = parsed.title;
+}
+
+function mergeDuplicateRequest(requestId, parsed) {
+    if (!parsed.title || !parsed.url) return false;
+
+    const dupId = findDuplicateRequest(parsed.title, parsed.url, requestId);
+    if (dupId) {
+        applyMetadataToRequest(capturedRequests[dupId], parsed);
+        delete capturedRequests[requestId];
+
+        if (downloadProgress[requestId]) {
+            if (!downloadProgress[dupId]) {
+                downloadProgress[dupId] = downloadProgress[requestId];
+                downloadProgress[dupId].title = parsed.title;
+            } else {
+                const existingStatus = downloadProgress[dupId].status;
+                const incomingStatus = downloadProgress[requestId].status;
+                if (existingStatus !== 'completed' || incomingStatus === 'completed') {
+                    if (!isActiveStatus(existingStatus)) {
+                        downloadProgress[dupId] = Object.assign(
+                            {},
+                            downloadProgress[dupId],
+                            downloadProgress[requestId],
+                            { title: parsed.title }
+                        );
+                    }
+                }
+            }
+            delete downloadProgress[requestId];
+        }
+        persistState();
+        return true;
+    }
+
+    const dupTitleId = findDuplicateByTitle(parsed.title, requestId);
+    if (!dupTitleId) return false;
+
+    const existingProgress = downloadProgress[dupTitleId];
+    if (existingProgress && isProtectedStatus(existingProgress.status)) {
+        applyMetadataToRequest(capturedRequests[dupTitleId], parsed);
+        delete capturedRequests[requestId];
+        persistState();
+        return true;
+    }
+
+    delete capturedRequests[dupTitleId];
+    if (downloadProgress[dupTitleId] && !downloadProgress[requestId]) {
+        downloadProgress[requestId] = downloadProgress[dupTitleId];
+        downloadProgress[requestId].title = parsed.title;
+    }
+    delete downloadProgress[dupTitleId];
+    return false;
+}
+
+function handleCapturedResponse(tabId, requestId) {
+    chrome.debugger.sendCommand(
+        { tabId },
+        'Network.getResponseBody',
+        { requestId },
+        (result) => {
+            if (chrome.runtime.lastError || !result || !result.body) return;
+            const entry = capturedRequests[requestId];
+            if (!entry) return;
+
+            entry.responseBody = result.body;
+            entry.base64Encoded = result.base64Encoded;
+
+            const parsed = parseVideoResponse(result.body);
+            const mergedAndDone = mergeDuplicateRequest(requestId, parsed);
+            if (mergedAndDone) return;
+
+            applyMetadataToRequest(capturedRequests[requestId], parsed);
+            persistState();
+
+            if (autoDownloadEnabled && parsed.url && parsed.title) {
+                let targetId = requestId;
+                if (!capturedRequests[targetId]) {
+                    targetId = findDuplicateRequest(parsed.title, parsed.url, null);
+                }
+                if (targetId && capturedRequests[targetId]) {
+                    triggerDownloadForRequest(targetId);
+                }
+            }
+        }
+    );
 }
 
 chrome.debugger.onEvent.addListener((debuggeeId, method, params) => {
@@ -431,158 +582,28 @@ chrome.debugger.onEvent.addListener((debuggeeId, method, params) => {
     if (!extensionEnabled && !pendingTabs.has(tabId)) return;
     if (!attachedTabs.has(tabId)) return;
 
-    if (method === "Network.requestWillBeSent") {
-        if (params.request.url.startsWith("https://workspacevideo-pa.clients6.google.com")) {
-            const requestId = params.requestId;
-            capturedRequests[requestId] = {
+    if (method === 'Network.requestWillBeSent') {
+        if (params.request.url.startsWith(CAPTURE_URL_PREFIX)) {
+            capturedRequests[params.requestId] = {
                 url: params.request.url,
                 method: params.request.method,
                 timestamp: params.timestamp,
-                tabId: tabId,
+                tabId,
                 capturedAt: Date.now()
             };
             persistState();
         }
-    } else if (method === "Network.responseReceived") {
-        const requestId = params.requestId;
-        if (capturedRequests[requestId]) {
-            chrome.debugger.sendCommand(
-                { tabId: tabId },
-                "Network.getResponseBody",
-                { requestId: requestId },
-                (result) => {
-                    if (chrome.runtime.lastError || !result || !result.body) return;
-                    capturedRequests[requestId].responseBody = result.body;
-                    capturedRequests[requestId].base64Encoded = result.base64Encoded;
-
-                    let newTitle = null;
-                    let newUrl = null;
-                    let newQuality = null;
-                    let newBitrate = null;
-
-                    try {
-                        const data = JSON.parse(result.body);
-                        const fsd = data.mediaStreamingData && data.mediaStreamingData.formatStreamingData;
-                        if (fsd && fsd.progressiveTranscodes && fsd.progressiveTranscodes.length > 0) {
-                            const transcodes = fsd.progressiveTranscodes;
-                            const last = transcodes[transcodes.length - 1];
-                            newUrl = last.url;
-
-                            const meta = last.transcodeMetadata || {};
-                            const mimeType = meta.mimeType || '';
-                            if (mimeType.startsWith('audio/')) {
-                                newQuality = 'AUDIO';
-                            } else if (meta.height) {
-                                newQuality = meta.height + 'p';
-                            } else if (meta.width) {
-                                newQuality = meta.width + 'p';
-                            } else {
-                                newQuality = '';
-                            }
-                            if (meta.maxContainerBitrate) {
-                                newBitrate = meta.maxContainerBitrate;
-                            }
-                        }
-                        if (data.mediaMetadata && data.mediaMetadata.title) {
-                            newTitle = data.mediaMetadata.title;
-                        }
-                    } catch (e) { }
-
-                    if (newTitle && newUrl) {
-                        const dupId = findDuplicateRequest(newTitle, newUrl, requestId);
-                        if (dupId) {
-                            const oldReq = capturedRequests[dupId];
-                            if (oldReq) {
-                                oldReq.lastItagUrl = newUrl;
-                                if (newQuality !== null) oldReq.quality = newQuality;
-                                if (newBitrate) oldReq.bitrate = newBitrate;
-                                oldReq.videoTitle = newTitle;
-                            }
-                            delete capturedRequests[requestId];
-                            if (downloadProgress[requestId]) {
-                                if (!downloadProgress[dupId]) {
-                                    downloadProgress[dupId] = downloadProgress[requestId];
-                                    downloadProgress[dupId].title = newTitle;
-                                } else {
-                                    const existingStatus = downloadProgress[dupId].status;
-                                    const incomingStatus = downloadProgress[requestId].status;
-                                    if (existingStatus === 'completed' && incomingStatus !== 'completed') {
-                                    } else if (existingStatus !== 'starting' && existingStatus !== 'downloading' && existingStatus !== 'paused') {
-                                        downloadProgress[dupId] = Object.assign(
-                                            {},
-                                            downloadProgress[dupId],
-                                            downloadProgress[requestId],
-                                            { title: newTitle }
-                                        );
-                                    }
-                                }
-                                delete downloadProgress[requestId];
-                            }
-                            persistState();
-                            return;
-                        }
-
-                        const dupTitleId = findDuplicateByTitle(newTitle, requestId);
-                        if (dupTitleId) {
-                            const existingProgress = downloadProgress[dupTitleId];
-                            const keepDupProgress = existingProgress && (
-                                existingProgress.status === 'starting' ||
-                                existingProgress.status === 'downloading' ||
-                                existingProgress.status === 'paused' ||
-                                existingProgress.status === 'completed'
-                            );
-
-                            if (keepDupProgress) {
-                                const oldReq = capturedRequests[dupTitleId];
-                                if (oldReq) {
-                                    oldReq.lastItagUrl = newUrl;
-                                    if (newQuality !== null) oldReq.quality = newQuality;
-                                    if (newBitrate) oldReq.bitrate = newBitrate;
-                                    oldReq.videoTitle = newTitle;
-                                }
-                                delete capturedRequests[requestId];
-                                persistState();
-                                return;
-                            }
-
-                            delete capturedRequests[dupTitleId];
-                            if (downloadProgress[dupTitleId] && !downloadProgress[requestId]) {
-                                downloadProgress[requestId] = downloadProgress[dupTitleId];
-                                downloadProgress[requestId].title = newTitle;
-                                delete downloadProgress[dupTitleId];
-                            } else if (downloadProgress[dupTitleId]) {
-                                delete downloadProgress[dupTitleId];
-                            }
-                        }
-                    }
-
-                    if (newUrl) capturedRequests[requestId].lastItagUrl = newUrl;
-                    if (newQuality !== null) capturedRequests[requestId].quality = newQuality;
-                    if (newBitrate) capturedRequests[requestId].bitrate = newBitrate;
-                    if (newTitle) capturedRequests[requestId].videoTitle = newTitle;
-
-                    persistState();
-
-                    // NOVO: dispara download automático se o modo estiver ativo
-                    if (autoDownloadEnabled && newUrl && newTitle) {
-                        // Se o requestId foi deletado por deduplicação, descobre o ID que ficou
-                        let targetId = requestId;
-                        if (!capturedRequests[targetId]) {
-                            const dup = findDuplicateRequest(newTitle, newUrl, null);
-                            if (dup) targetId = dup;
-                        }
-                        if (targetId && capturedRequests[targetId]) {
-                            triggerDownloadForRequest(targetId);
-                        }
-                    }
-                }
-            );
-        }
+    } else if (method === 'Network.responseReceived' && capturedRequests[params.requestId]) {
+        handleCapturedResponse(tabId, params.requestId);
     }
 });
 
+// ============================================================================
+// FUNÇÃO INJETADA NA ABA PARA DOWNLOAD EM CHUNKS
+// (Precisa ser 100% autocontida pois é serializada por chrome.scripting)
+// ============================================================================
 function chunkedDownloadFn(url, videoTitle, requestId) {
-    const CHUNK_SIZE = 2 * 1024 * 1024;
+    const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB por requisição
     const CONCURRENCY = 8;
     const MAX_RETRIES = 4;
     const MIN_RELIABLE_SIZE = 256 * 1024;
@@ -590,19 +611,19 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
 
     let isPaused = false;
     let isCancelled = false;
-    let messageListener = null;
 
     const abortController = (typeof AbortController !== 'undefined')
-        ? new AbortController() : null;
+        ? new AbortController()
+        : null;
 
     const sanitizeTitle = (raw) => {
-        let t = (raw || 'video')
+        let title = (raw || 'video')
             .replace(/[\\/:*?"<>|]/g, '_')
             .replace(/\s+/g, ' ')
             .replace(/^[\s.]+|[\s.]+$/g, '')
             .replace(/\.mp4$/i, '');
-        if (t.length > 200) t = t.substring(0, 200);
-        return t + '.mp4';
+        if (title.length > 200) title = title.substring(0, 200);
+        return `${title}.mp4`;
     };
 
     const safeTitle = sanitizeTitle(videoTitle);
@@ -611,17 +632,25 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
         try {
             chrome.runtime.sendMessage({
                 type: 'downloadProgressUpdate',
-                requestId: requestId,
-                status: status,
+                requestId,
+                status,
                 completed: completedBytes,
                 total: totalBytes,
-                percent: percent,
-                error: error
+                percent,
+                error
             }, () => { void chrome.runtime.lastError; });
         } catch (e) { }
     };
 
-    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+    const sleepCancellable = async (ms) => {
+        const steps = Math.max(1, Math.floor(ms / 50));
+        for (let i = 0; i < steps; i++) {
+            if (isCancelled || isPaused) return;
+            await sleep(50);
+        }
+    };
 
     const waitIfPaused = async () => {
         while (isPaused && !isCancelled) {
@@ -629,7 +658,7 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
         }
     };
 
-    messageListener = (msg) => {
+    const messageListener = (msg) => {
         if (!msg || msg.requestId !== requestId) return;
         if (msg.type === 'pauseDownload') {
             isPaused = true;
@@ -643,65 +672,50 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
             }
         }
     };
-    try {
-        chrome.runtime.onMessage.addListener(messageListener);
-    } catch (e) { }
+
+    try { chrome.runtime.onMessage.addListener(messageListener); } catch (e) { }
 
     const beforeUnloadHandler = (event) => {
         event.preventDefault();
         event.returnValue = 'A video download is still in progress. Are you sure you want to leave?';
         try {
-            chrome.runtime.sendMessage({
-                type: 'showPopup',
-                requestId: requestId
-            }, () => { void chrome.runtime.lastError; });
+            chrome.runtime.sendMessage({ type: 'showPopup', requestId }, () => { void chrome.runtime.lastError; });
         } catch (e) { }
-        return 'A video download is still in progress. Are you sure you want to leave?';
+        return event.returnValue;
     };
-    try {
-        window.addEventListener('beforeunload', beforeUnloadHandler);
-    } catch (e) { }
+
+    try { window.addEventListener('beforeunload', beforeUnloadHandler); } catch (e) { }
 
     const cleanup = () => {
-        try {
-            chrome.runtime.onMessage.removeListener(messageListener);
-        } catch (e) { }
-        try {
-            window.removeEventListener('beforeunload', beforeUnloadHandler);
-        } catch (e) { }
+        try { chrome.runtime.onMessage.removeListener(messageListener); } catch (e) { }
+        try { window.removeEventListener('beforeunload', beforeUnloadHandler); } catch (e) { }
     };
 
     const triggerDownload = (blob) => {
         const downloadURL = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = downloadURL;
-        a.download = safeTitle;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
+        const link = document.createElement('a');
+        link.href = downloadURL;
+        link.download = safeTitle;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
         setTimeout(() => { try { URL.revokeObjectURL(downloadURL); } catch (e) { } }, 60000);
     };
 
-    const isUrlExpired = (response) => {
-        if (!response) return false;
-        if (response.status === 403) return true;
-        if (response.status === 410) return true;
-        return false;
-    };
+    const isUrlExpired = (response) => Boolean(response && (response.status === 403 || response.status === 410));
 
-    const isAbortError = (e) => {
-        if (!e) return false;
-        if (e.name === 'AbortError') return true;
-        if (e.name === 'TimeoutError') return false;
-        const msg = (e.message || '').toLowerCase();
+    const isAbortError = (err) => {
+        if (!err) return false;
+        if (err.name === 'AbortError') return true;
+        if (err.name === 'TimeoutError') return false;
+        const msg = (err.message || '').toLowerCase();
         return msg.includes('abort') || msg.includes('signal is aborted');
     };
 
     const makeChunkedRequest = async (chunkUrl, start, end) => {
         const localController = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-
-        const pauseChecker = setInterval(() => {
-            if (isCancelled) {
+        const cancelChecker = setInterval(() => {
+            if (isCancelled && localController) {
                 try { localController.abort(); } catch (e) { }
             }
         }, 50);
@@ -710,98 +724,60 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
             const response = await fetch(chunkUrl, {
                 credentials: 'include',
                 headers: {
-                    Range: 'bytes=' + start + '-' + end,
+                    Range: `bytes=${start}-${end}`,
                     'Cache-Control': 'no-cache',
-                    'Pragma': 'no-cache'
+                    Pragma: 'no-cache'
                 },
                 signal: localController ? localController.signal : undefined
             });
             return { response, controller: localController };
         } finally {
-            clearInterval(pauseChecker);
+            clearInterval(cancelChecker);
         }
     };
 
-    (async () => {
+    async function probeVideoSize() {
+        let totalSize = 0;
+        let rangeSupported = false;
+
         try {
-            report('starting', 0, 0, 0, null);
+            const probe = await fetch(url, {
+                credentials: 'include',
+                headers: { Range: 'bytes=0-0' },
+                signal: abortController ? abortController.signal : undefined
+            });
 
-            if (isCancelled) {
-                report('cancelled', 0, 0, 0, null);
-                cleanup();
-                return;
+            if (isUrlExpired(probe)) {
+                return { expired: true, totalSize: 0, rangeSupported: false };
             }
 
-            let totalSize = 0;
-            let rangeSupported = false;
+            if (probe.status === 206 || probe.ok) {
+                if (probe.status === 206) rangeSupported = true;
 
-            try {
-                const probe = await fetch(url, {
-                    credentials: 'include',
-                    headers: { Range: 'bytes=0-0' },
-                    signal: abortController ? abortController.signal : undefined
-                });
-
-                if (isUrlExpired(probe)) {
-                    report('error', 0, 0, 0, 'Video URL has expired. Reload the Drive tab to recapture a fresh URL.');
-                    cleanup();
-                    return;
+                const contentRange = probe.headers.get('Content-Range');
+                const rangeMatch = contentRange && contentRange.match(/\/(\d+)/);
+                if (rangeMatch) {
+                    totalSize = parseInt(rangeMatch[1], 10);
+                    rangeSupported = true;
                 }
 
-                if (probe.status === 206 || probe.ok) {
-                    if (probe.status === 206) rangeSupported = true;
-
-                    const cr = probe.headers.get('Content-Range');
-                    if (cr) {
-                        const m = cr.match(/\/(\d+)/);
-                        if (m) {
-                            totalSize = parseInt(m[1], 10);
-                            rangeSupported = true;
-                        }
-                    }
-
-                    if (!totalSize) {
-                        const cl = probe.headers.get('Content-Length');
-                        if (cl) {
-                            const clNum = parseInt(cl, 10);
-                            if (clNum > 1) {
-                                totalSize = clNum;
-                                rangeSupported = false;
-                            }
-                        }
+                if (!totalSize) {
+                    const contentLength = probe.headers.get('Content-Length');
+                    const lengthNum = contentLength ? parseInt(contentLength, 10) : 0;
+                    if (lengthNum > 1) {
+                        totalSize = lengthNum;
+                        rangeSupported = false;
                     }
                 }
-
-                try { await probe.arrayBuffer(); } catch (e) { }
-            } catch (probeErr) {
-                if (isCancelled) {
-                    report('cancelled', 0, 0, 0, null);
-                    cleanup();
-                    return;
-                }
             }
 
-            if (isCancelled) {
-                report('cancelled', 0, 0, 0, null);
-                cleanup();
-                return;
-            }
-
-            if (!totalSize || totalSize < MIN_RELIABLE_SIZE || !rangeSupported) {
-                await streamingDownload();
-                return;
-            }
-
-            await chunkedDownload(totalSize);
+            try { await probe.arrayBuffer(); } catch (e) { }
         } catch (err) {
-            if (isCancelled) {
-                report('cancelled', 0, 0, 0, null);
-            } else {
-                report('error', 0, 0, 0, err && err.message ? err.message : String(err));
-            }
-            cleanup();
+            if (isCancelled) throw err;
         }
-    })();
+
+        return { expired: false, totalSize, rangeSupported };
+    }
 
     async function streamingDownload() {
         let lastErr = null;
@@ -840,7 +816,7 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
             }
 
             if (!response.ok && response.status !== 206) {
-                lastErr = new Error('HTTP ' + response.status);
+                lastErr = new Error(`HTTP ${response.status}`);
                 if (attempt < STREAMING_MAX_RETRIES) {
                     await sleep(500 * attempt);
                     continue;
@@ -850,8 +826,6 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
 
             const contentLength = parseInt(response.headers.get('Content-Length') || '0', 10);
             const reader = response.body ? response.body.getReader() : null;
-            const chunks = [];
-            let received = 0;
 
             if (!reader) {
                 try {
@@ -865,6 +839,9 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
                 return;
             }
 
+            const chunks = [];
+            let received = 0;
+
             try {
                 while (true) {
                     if (isCancelled) {
@@ -873,9 +850,10 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
                         cleanup();
                         return;
                     }
+
                     if (isPaused) {
-                        report('paused', received, contentLength,
-                            contentLength > 0 ? Math.round((received / contentLength) * 100) : 0, null);
+                        const pausedPct = contentLength > 0 ? Math.round((received / contentLength) * 100) : 0;
+                        report('paused', received, contentLength, pausedPct, null);
                         await waitIfPaused();
                         if (isCancelled) {
                             try { reader.cancel(); } catch (e) { }
@@ -883,15 +861,14 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
                             cleanup();
                             return;
                         }
-                        report('downloading', received, contentLength,
-                            contentLength > 0 ? Math.round((received / contentLength) * 100) : 0, null);
+                        report('downloading', received, contentLength, pausedPct, null);
                     }
 
                     const { done, value } = await reader.read();
                     if (done) break;
+
                     chunks.push(value);
                     received += value.byteLength;
-
                     const percent = contentLength > 0
                         ? Math.min(100, Math.round((received / contentLength) * 100))
                         : 0;
@@ -916,31 +893,31 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
                         cleanup();
                         return;
                     }
-                    report('downloading', received, contentLength,
-                        contentLength > 0 ? Math.round((received / contentLength) * 100) : 0, null);
+                    const resumePct = contentLength > 0 ? Math.round((received / contentLength) * 100) : 0;
+                    report('downloading', received, contentLength, resumePct, null);
                     continue;
                 }
-                if (isAbortError(e) && !isCancelled) {
-                    continue;
-                }
+                if (isAbortError(e) && !isCancelled) continue;
+
                 lastErr = e;
                 if (attempt < STREAMING_MAX_RETRIES) {
                     await sleep(500 * attempt);
                     continue;
                 }
-                report('error', received, contentLength, 0,
-                    e && e.message ? e.message : String(e));
+                report('error', received, contentLength, 0, e && e.message ? e.message : String(e));
                 cleanup();
                 return;
             }
         }
 
         if (lastErr) {
-            if (isCancelled) {
-                report('cancelled', 0, 0, 0, null);
-            } else {
-                report('error', 0, 0, 0, lastErr && lastErr.message ? lastErr.message : String(lastErr));
-            }
+            report(
+                isCancelled ? 'cancelled' : 'error',
+                0,
+                0,
+                0,
+                isCancelled ? null : (lastErr.message || String(lastErr))
+            );
         }
         cleanup();
     }
@@ -948,8 +925,7 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
     async function chunkedDownload(totalSize) {
         const ranges = [];
         for (let start = 0; start < totalSize; start += CHUNK_SIZE) {
-            const end = Math.min(start + CHUNK_SIZE - 1, totalSize - 1);
-            ranges.push({ start: start, end: end });
+            ranges.push({ start, end: Math.min(start + CHUNK_SIZE - 1, totalSize - 1) });
         }
 
         report('downloading', 0, totalSize, 0, null);
@@ -959,182 +935,182 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
         let bytesDownloaded = 0;
         let lastReportTime = 0;
 
-        async function worker() {
-            while (true) {
-                if (isCancelled) return;
+        async function downloadSingleChunk(index) {
+            const { start, end } = ranges[index];
+            const expected = end - start + 1;
 
+            for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+                if (isCancelled) return;
                 if (isPaused) {
                     await waitIfPaused();
                     if (isCancelled) return;
                 }
 
-                const index = nextIndex++;
-                if (index >= ranges.length) return;
+                let response = null;
+                try {
+                    const sep = url.includes('?') ? '&' : '?';
+                    const chunkUrl = `${url}${sep}rn=${index}.${attempt}.${Date.now()}`;
+                    const result = await makeChunkedRequest(chunkUrl, start, end);
+                    response = result.response;
 
-                const { start, end } = ranges[index];
-                let chunkComplete = false;
-                let rangeIgnored = false;
+                    if (response.status === 200 && response.headers.get('Content-Range')) {
+                        throw new Error('Server ignored Range header. Cannot safely download in chunks. Try again or use a different video.');
+                    }
 
-                for (let attempt = 1; attempt <= MAX_RETRIES && !chunkComplete; attempt++) {
+                    if (isUrlExpired(response)) {
+                        throw new Error('Video URL has expired. Reload the Drive tab to recapture a fresh URL.');
+                    }
+
+                    if (!response.ok && response.status !== 206) {
+                        response = null;
+                    }
+                } catch (e) {
                     if (isCancelled) return;
                     if (isPaused) {
                         await waitIfPaused();
                         if (isCancelled) return;
+                        attempt--;
+                        continue;
                     }
-
-                    let response = null;
-                    try {
-                        const chunkUrl = url + (url.indexOf('?') >= 0 ? '&' : '?') +
-                            'rn=' + index + '.' + attempt + '.' + Date.now();
-
-                        const result = await makeChunkedRequest(chunkUrl, start, end);
-                        response = result.response;
-
-                        if (response.status === 200 && response.headers.get('Content-Range')) {
-                            rangeIgnored = true;
-                            break;
-                        }
-                        if (response.ok || response.status === 206) {
-                            if (isUrlExpired(response)) {
-                                report('error', bytesDownloaded, totalSize,
-                                    Math.round((bytesDownloaded / totalSize) * 100),
-                                    'Video URL has expired. Reload the Drive tab to recapture a fresh URL.');
-                                cleanup();
-                                return;
-                            }
-                        } else {
-                            if (isUrlExpired(response)) {
-                                report('error', bytesDownloaded, totalSize,
-                                    Math.round((bytesDownloaded / totalSize) * 100),
-                                    'Video URL has expired. Reload the Drive tab to recapture a fresh URL.');
-                                cleanup();
-                                return;
-                            }
-                            response = null;
-                        }
-                    } catch (e) {
-                        if (isCancelled) return;
-                        if (isPaused) {
-                            await waitIfPaused();
-                            if (isCancelled) return;
-                            attempt--;
-                            continue;
-                        }
-                        if (isAbortError(e) && !isCancelled) {
-                            attempt--;
-                            continue;
-                        }
-                        response = null;
+                    if (isAbortError(e) && !isCancelled) {
+                        attempt--;
+                        continue;
                     }
-
-                    if (rangeIgnored) break;
-
-                    if (!response) {
-                        if (attempt < MAX_RETRIES) {
-                            const waitMs = 200 * attempt;
-                            const steps = Math.max(1, Math.floor(waitMs / 50));
-                            for (let i = 0; i < steps; i++) {
-                                if (isCancelled) return;
-                                if (isPaused) break;
-                                await sleep(50);
-                            }
-                            continue;
-                        }
-                        throw new Error('Chunk ' + (index + 1) + ' failed after ' + MAX_RETRIES + ' retries');
-                    }
-
-                    let data;
-                    try {
-                        data = await response.arrayBuffer();
-                    } catch (e) {
-                        if (isCancelled) return;
-                        if (isPaused) {
-                            await waitIfPaused();
-                            if (isCancelled) return;
-                            attempt--;
-                            continue;
-                        }
-                        if (isAbortError(e) && !isCancelled) {
-                            attempt--;
-                            continue;
-                        }
-                        if (attempt < MAX_RETRIES) {
-                            const waitMs = 200 * attempt;
-                            const steps = Math.max(1, Math.floor(waitMs / 50));
-                            for (let i = 0; i < steps; i++) {
-                                if (isCancelled) return;
-                                await sleep(50);
-                            }
-                            continue;
-                        }
+                    if (e.message && (e.message.includes('Range header') || e.message.includes('expired'))) {
                         throw e;
                     }
+                    response = null;
+                }
 
+                if (!response) {
+                    if (attempt < MAX_RETRIES) {
+                        await sleepCancellable(200 * attempt);
+                        continue;
+                    }
+                    throw new Error(`Chunk ${index + 1} failed after ${MAX_RETRIES} retries`);
+                }
+
+                let data;
+                try {
+                    data = await response.arrayBuffer();
+                } catch (e) {
                     if (isCancelled) return;
-
-                    const expected = end - start + 1;
-                    if (data.byteLength < expected) {
-                        if (attempt < MAX_RETRIES) {
-                            await sleep(200 * attempt);
-                            continue;
-                        }
-                        throw new Error('Chunk ' + (index + 1) + ' short read: ' + data.byteLength + '/' + expected);
+                    if (isPaused) {
+                        await waitIfPaused();
+                        if (isCancelled) return;
+                        attempt--;
+                        continue;
                     }
-                    chunks[index] = (data.byteLength > expected) ? data.slice(0, expected) : data;
-                    bytesDownloaded += chunks[index].byteLength;
-                    chunkComplete = true;
-
-                    const now = Date.now();
-                    if (now - lastReportTime > 100 || bytesDownloaded >= totalSize) {
-                        lastReportTime = now;
-                        const percent = Math.min(100, Math.round((bytesDownloaded / totalSize) * 100));
-                        report('downloading', bytesDownloaded, totalSize, percent, null);
+                    if (isAbortError(e) && !isCancelled) {
+                        attempt--;
+                        continue;
                     }
+                    if (attempt < MAX_RETRIES) {
+                        await sleepCancellable(200 * attempt);
+                        continue;
+                    }
+                    throw e;
                 }
 
                 if (isCancelled) return;
-                if (rangeIgnored) {
-                    throw new Error('Server ignored Range header. Cannot safely download in chunks. Try again or use a different video.');
+
+                if (data.byteLength < expected) {
+                    if (attempt < MAX_RETRIES) {
+                        await sleep(200 * attempt);
+                        continue;
+                    }
+                    throw new Error(`Chunk ${index + 1} short read: ${data.byteLength}/${expected}`);
                 }
-                if (!chunkComplete) {
-                    throw new Error('Chunk ' + (index + 1) + ' failed after ' + MAX_RETRIES + ' retries');
+
+                chunks[index] = data.byteLength > expected ? data.slice(0, expected) : data;
+                bytesDownloaded += chunks[index].byteLength;
+
+                const now = Date.now();
+                if (now - lastReportTime > 100 || bytesDownloaded >= totalSize) {
+                    lastReportTime = now;
+                    const percent = Math.min(100, Math.round((bytesDownloaded / totalSize) * 100));
+                    report('downloading', bytesDownloaded, totalSize, percent, null);
                 }
+                return;
+            }
+
+            throw new Error(`Chunk ${index + 1} failed after ${MAX_RETRIES} retries`);
+        }
+
+        async function worker() {
+            while (true) {
+                if (isCancelled) return;
+                const index = nextIndex++;
+                if (index >= ranges.length) return;
+                await downloadSingleChunk(index);
             }
         }
 
         try {
             await Promise.all(
-                Array.from(
-                    { length: Math.min(CONCURRENCY, ranges.length) },
-                    () => worker()
-                )
+                Array.from({ length: Math.min(CONCURRENCY, ranges.length) }, () => worker())
             );
 
             if (isCancelled) {
-                report('cancelled', bytesDownloaded, totalSize,
-                    Math.round((bytesDownloaded / totalSize) * 100), null);
-                cleanup();
+                report('cancelled', bytesDownloaded, totalSize, Math.round((bytesDownloaded / totalSize) * 100), null);
                 return;
             }
 
             const blob = new Blob(chunks, { type: 'video/mp4' });
             if (blob.size !== totalSize) {
-                throw new Error('Final size mismatch: ' + blob.size + '/' + totalSize);
+                throw new Error(`Final size mismatch: ${blob.size}/${totalSize}`);
             }
 
             triggerDownload(blob);
             report('completed', blob.size, blob.size, 100, null);
         } catch (err) {
+            const percent = totalSize > 0 ? Math.round((bytesDownloaded / totalSize) * 100) : 0;
             if (isCancelled) {
-                report('cancelled', bytesDownloaded, totalSize,
-                    Math.round((bytesDownloaded / totalSize) * 100), null);
+                report('cancelled', bytesDownloaded, totalSize, percent, null);
             } else {
-                report('error', bytesDownloaded, totalSize,
-                    Math.round((bytesDownloaded / totalSize) * 100),
-                    err && err.message ? err.message : String(err));
+                report('error', bytesDownloaded, totalSize, percent, err && err.message ? err.message : String(err));
             }
         } finally {
             cleanup();
         }
     }
+
+    (async () => {
+        try {
+            report('starting', 0, 0, 0, null);
+
+            if (isCancelled) {
+                report('cancelled', 0, 0, 0, null);
+                cleanup();
+                return;
+            }
+
+            const probe = await probeVideoSize();
+            if (probe.expired) {
+                report('error', 0, 0, 0, 'Video URL has expired. Reload the Drive tab to recapture a fresh URL.');
+                cleanup();
+                return;
+            }
+
+            if (isCancelled) {
+                report('cancelled', 0, 0, 0, null);
+                cleanup();
+                return;
+            }
+
+            if (!probe.totalSize || probe.totalSize < MIN_RELIABLE_SIZE || !probe.rangeSupported) {
+                await streamingDownload();
+                return;
+            }
+
+            await chunkedDownload(probe.totalSize);
+        } catch (err) {
+            if (isCancelled) {
+                report('cancelled', 0, 0, 0, null);
+            } else {
+                report('error', 0, 0, 0, err && err.message ? err.message : String(err));
+            }
+            cleanup();
+        }
+    })();
 }

@@ -1,34 +1,51 @@
-from dataclasses import dataclass
+import argparse
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Optional
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 
+BASE_DIR = Path(__file__).resolve().parent
+
+
 # ==============================================================================
-# CONFIGURAÇÕES (ajuste aqui conforme necessário)
+# CONFIGURAÇÕES PADRÃO (podem ser sobrescritas via linha de comando ou env vars)
 # ==============================================================================
+def default_devtools_port_candidates() -> tuple[Path, ...]:
+    """Retorna os caminhos possíveis do arquivo DevToolsActivePort por sistema operacional."""
+    home = Path.home()
+    if sys.platform == "win32":
+        local_app_data = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+        return (local_app_data / "Google" / "Chrome" / "User Data" / "DevToolsActivePort",)
+    if sys.platform == "darwin":
+        return (
+            home / "Library" / "Application Support" / "Google" / "Chrome" / "DevToolsActivePort",
+        )
+    return (
+        home / ".config" / "google-chrome" / "DevToolsActivePort",
+        home / ".config" / "chromium" / "DevToolsActivePort",
+    )
+
+
 @dataclass(frozen=True)
 class Config:
     # Arquivos e pastas
-    extension_dir: Path = Path(__file__).resolve().parent
-    urls_file: Path = Path(__file__).resolve().parent / "urls_classroom.txt"
+    extension_dir: Path = BASE_DIR / "Classroom-extesion"
+    urls_file: Path = BASE_DIR / "urls_classroom.txt"
     downloads_dir: Path = Path.home() / "Downloads"
 
     # Conexão com o Google Chrome normal (chrome://inspect/#remote-debugging)
-    cdp_url: str = "http://127.0.0.1:9222"
-    devtools_active_port: Path = (
-        Path(os.environ.get("LOCALAPPDATA", ""))
-        / "Google"
-        / "Chrome"
-        / "User Data"
-        / "DevToolsActivePort"
+    cdp_url: str = os.environ.get("CHROME_CDP_URL", "http://127.0.0.1:9222")
+    devtools_port_candidates: tuple[Path, ...] = field(
+        default_factory=default_devtools_port_candidates
     )
 
-    # Identificação da extensão
+    # Identificação da extensão (detectada automaticamente pelo nome no manifest.json)
     target_extension_name: str = "Drive Private Video Downloader"
-    fallback_extension_id: str = "bapodmdpkofjkoahkoahlmolheoobdcb"
+    extension_id: Optional[str] = os.environ.get("CLASSROOM_EXTENSION_ID") or None
 
     # Concorrência e timeouts
     max_concurrent_downloads: int = 3
@@ -39,7 +56,52 @@ class Config:
     poll_interval_ms: int = 1000
 
 
-CONFIG = Config()
+def parse_args() -> Config:
+    defaults = Config()
+    parser = argparse.ArgumentParser(
+        description="Automatiza o download de vídeos do Google Drive/Classroom usando a extensão no Chrome."
+    )
+    parser.add_argument(
+        "-u",
+        "--urls",
+        type=Path,
+        default=defaults.urls_file,
+        help=f"Arquivo .txt com uma URL por linha (padrão: {defaults.urls_file.name})",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=defaults.downloads_dir,
+        help=f"Pasta onde os vídeos serão salvos (padrão: {defaults.downloads_dir})",
+    )
+    parser.add_argument(
+        "-c",
+        "--concurrency",
+        type=int,
+        default=defaults.max_concurrent_downloads,
+        choices=[1, 2, 3],
+        help="Quantidade máxima de downloads simultâneos (1 a 3; padrão: 3)",
+    )
+    parser.add_argument(
+        "--cdp-url",
+        default=defaults.cdp_url,
+        help=f"URL HTTP de fallback do DevTools caso DevToolsActivePort não exista (padrão: {defaults.cdp_url})",
+    )
+    parser.add_argument(
+        "--extension-id",
+        default=defaults.extension_id,
+        help="ID manual da extensão (opcional; normalmente detectado automaticamente)",
+    )
+    args = parser.parse_args()
+
+    return Config(
+        urls_file=args.urls.expanduser().resolve(),
+        downloads_dir=args.output.expanduser().resolve(),
+        max_concurrent_downloads=args.concurrency,
+        cdp_url=args.cdp_url,
+        extension_id=args.extension_id,
+    )
 
 
 # ==============================================================================
@@ -135,7 +197,10 @@ class ConsoleProgressLogger:
 # ==============================================================================
 def load_urls(urls_file: Path) -> list[str]:
     if not urls_file.exists():
-        raise FileNotFoundError(f"Arquivo de URLs não encontrado: {urls_file}")
+        raise FileNotFoundError(
+            f"Arquivo de URLs não encontrado: {urls_file}\n"
+            "Crie o arquivo (ou copie urls_classroom.example.txt) com uma URL do Drive por linha."
+        )
 
     with urls_file.open("r", encoding="utf-8") as f:
         return [
@@ -161,10 +226,12 @@ def unique_target_path(directory: Path, filename: str) -> Path:
 
 def resolve_cdp_endpoint(config: Config) -> str:
     """Obtém a URL WebSocket do DevToolsActivePort (Chrome 136+) com fallback HTTP."""
-    if config.devtools_active_port.is_file():
+    for candidate in config.devtools_port_candidates:
+        if not candidate.is_file():
+            continue
         lines = [
             line.strip()
-            for line in config.devtools_active_port.read_text(encoding="utf-8").splitlines()
+            for line in candidate.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
         if len(lines) >= 2 and lines[0].isdigit() and lines[1].startswith("/"):
@@ -189,7 +256,10 @@ def connect_to_chrome(playwright, config: Config) -> Optional[Browser]:
         return None
 
 
-def find_extension_id(context: BrowserContext, config: Config) -> str:
+def find_extension_id(context: BrowserContext, config: Config) -> Optional[str]:
+    if config.extension_id:
+        return config.extension_id
+
     for worker in context.service_workers:
         if not worker.url.startswith("chrome-extension://"):
             continue
@@ -199,7 +269,7 @@ def find_extension_id(context: BrowserContext, config: Config) -> str:
             name = ""
         if name == config.target_extension_name:
             return worker.url.split("/")[2]
-    return config.fallback_extension_id
+    return None
 
 
 def open_extension_popup(context: BrowserContext, extension_id: str) -> Optional[Page]:
@@ -214,8 +284,8 @@ def open_extension_popup(context: BrowserContext, extension_id: str) -> Optional
     except Exception as exc:
         print(f"Não foi possível abrir o popup da extensão (ID: {extension_id}).")
         print(
-            "Verifique em chrome://extensions se a extensão está carregada e "
-            "atualize fallback_extension_id em Config se o ID for diferente."
+            "Verifique em chrome://extensions se a extensão está carregada ou informe "
+            "o ID manualmente via --extension-id."
         )
         print(f"Detalhe técnico: {exc}")
         popup_page.close()
@@ -379,7 +449,6 @@ def run_download_queue(
     config: Config,
     logger: ConsoleProgressLogger,
 ) -> None:
-
     # Garante login no Google Drive antes de iniciar os downloads paralelos
     slots[0].page.goto(
         "https://drive.google.com/",
@@ -423,15 +492,16 @@ def run_download_queue(
 # PONTO DE ENTRADA
 # ==============================================================================
 def main() -> None:
-    urls = load_urls(CONFIG.urls_file)
+    config = parse_args()
+    urls = load_urls(config.urls_file)
     if not urls:
         print("Nenhuma URL encontrada no arquivo.")
         return
 
-    CONFIG.downloads_dir.mkdir(parents=True, exist_ok=True)
+    config.downloads_dir.mkdir(parents=True, exist_ok=True)
 
     with sync_playwright() as playwright:
-        browser = connect_to_chrome(playwright, CONFIG)
+        browser = connect_to_chrome(playwright, config)
         if browser is None:
             return
 
@@ -441,7 +511,16 @@ def main() -> None:
             return
 
         context = browser.contexts[0]
-        extension_id = find_extension_id(context, CONFIG)
+        extension_id = find_extension_id(context, config)
+        if extension_id is None:
+            print(f"Extensão '{config.target_extension_name}' não encontrada no Chrome.")
+            print(
+                "Carregue a extensão em chrome://extensions ('Modo do desenvolvedor' -> "
+                f"'Carregar sem compactação' -> {config.extension_dir}) ou passe --extension-id."
+            )
+            browser.close()
+            return
+
         popup_page = open_extension_popup(context, extension_id)
         if popup_page is None:
             browser.close()
@@ -451,11 +530,11 @@ def main() -> None:
         configure_extension(popup_page)
 
         logger = ConsoleProgressLogger()
-        num_slots = min(CONFIG.max_concurrent_downloads, len(urls))
-        slots = create_slots(context, num_slots, CONFIG.downloads_dir, logger)
+        num_slots = min(config.max_concurrent_downloads, len(urls))
+        slots = create_slots(context, num_slots, config.downloads_dir, logger)
 
         try:
-            run_download_queue(slots, urls, popup_page, CONFIG, logger)
+            run_download_queue(slots, urls, popup_page, config, logger)
         finally:
             for slot in slots:
                 try:
