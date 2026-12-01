@@ -32,13 +32,13 @@ def ext_msg(popup: Page, msg: dict) -> Any:
     )
 
 
-def open_tracked_page(context: BrowserContext, popup: Page) -> tuple[Page, Optional[int]]:
-    """Abre uma nova aba e retorna a instância Page junto com seu tabId interno do Chrome."""
-    before_ids = set(popup.evaluate("async () => (await chrome.tabs.query({})).map(t => t.id)"))
-    page = context.new_page()
-    after_ids = set(popup.evaluate("async () => (await chrome.tabs.query({})).map(t => t.id)"))
-    diff = after_ids - before_ids
-    return page, next(iter(diff), None)
+def setup_extension(context: BrowserContext, ext_id: str) -> Page:
+    popup = context.new_page()
+    popup.goto(f"chrome-extension://{ext_id}/popup.html", wait_until="domcontentloaded", timeout=15000)
+    ext_msg(popup, {"type": "setEnabled", "enabled": True, "tabId": 0})
+    ext_msg(popup, {"type": "setAutoDownload", "enabled": False})
+    ext_msg(popup, {"type": "clearHistory"})
+    return popup
 
 
 def wait_google_login(page: Page, prefix: str = "") -> None:
@@ -48,19 +48,17 @@ def wait_google_login(page: Page, prefix: str = "") -> None:
         page.wait_for_load_state("load")
 
 
-def close_slot(slot: dict) -> None:
-    if slot["page"] is not None:
-        try:
-            slot["page"].close()
-        except Exception:
-            pass
-    slot.update(
-        page=None,
-        tab_id=None,
-        state="idle",
-        url_idx=None,
-        rid=None,
-        reloaded=False,
-        saved=False,
-        skipped=False,
-    )
+def ensure_drive_session(context: BrowserContext, timeout_ms: int) -> None:
+    page = context.new_page()
+    try:
+        page.goto("https://drive.google.com/", wait_until="domcontentloaded", timeout=timeout_ms)
+        wait_google_login(page)
+    finally:
+        page.close()
+
+
+def open_tracked_page(context: BrowserContext, popup: Page) -> tuple[Page, Optional[int]]:
+    before_ids = set(popup.evaluate("async () => (await chrome.tabs.query({})).map(t => t.id)"))
+    page = context.new_page()
+    after_ids = set(popup.evaluate("async () => (await chrome.tabs.query({})).map(t => t.id)"))
+    return page, next(iter(after_ids - before_ids), None)
