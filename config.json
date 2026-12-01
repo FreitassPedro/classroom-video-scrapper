@@ -1,0 +1,15 @@
+{
+  "extension_dir": "Classroom-extesion",
+  "urls_file": "urls_classroom.txt",
+  "downloads_dir": "downloads",
+  "cdp_url": "http://127.0.0.1:9222",
+  "devtools_port_candidates": [],
+  "target_extension_name": "Drive Private Video Downloader",
+  "extension_id": "bapodmdpkofjkoahkoahlmolheoobdcb",
+  "max_concurrent_downloads": 3,
+  "capture_timeout_sec": 45,
+  "reload_if_no_capture_sec": 20,
+  "download_timeout_sec": 5400,
+  "page_goto_timeout_ms": 60000,
+  "poll_interval_ms": 1000
+}

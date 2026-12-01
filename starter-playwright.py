@@ -1,24 +1,26 @@
 import argparse
 from dataclasses import dataclass, field
-import os
+import json
 from pathlib import Path
+import re
 import sys
 import time
-from typing import Optional
+from typing import Any, Optional
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 
 BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_CONFIG_FILE = BASE_DIR / "config.json"
 
 
 # ==============================================================================
-# CONFIGURAÇÕES PADRÃO (podem ser sobrescritas via linha de comando ou env vars)
+# CONFIGURAÇÕES PADRÃO E CARREGAMENTO VIA JSON
 # ==============================================================================
 def default_devtools_port_candidates() -> tuple[Path, ...]:
     """Retorna os caminhos possíveis do arquivo DevToolsActivePort por sistema operacional."""
     home = Path.home()
     if sys.platform == "win32":
-        local_app_data = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+        local_app_data = home / "AppData" / "Local"
         return (local_app_data / "Google" / "Chrome" / "User Data" / "DevToolsActivePort",)
     if sys.platform == "darwin":
         return (
@@ -29,6 +31,12 @@ def default_devtools_port_candidates() -> tuple[Path, ...]:
         home / ".config" / "chromium" / "DevToolsActivePort",
     )
 
+def resolve_config_path(raw_path: str | Path, base_dir: Path = BASE_DIR) -> Path:
+    """Resolve caminhos relativos a partir de base_dir e expande '~'."""
+    path = Path(raw_path).expanduser()
+    if not path.is_absolute():
+        path = base_dir / path
+    return path.resolve()
 
 @dataclass(frozen=True)
 class Config:
@@ -38,14 +46,14 @@ class Config:
     downloads_dir: Path = BASE_DIR / "downloads"
 
     # Conexão com o Google Chrome normal (chrome://inspect/#remote-debugging)
-    cdp_url: str = os.environ.get("CHROME_CDP_URL", "http://127.0.0.1:9222")
+    cdp_url: str = "http://127.0.0.1:9222"
     devtools_port_candidates: tuple[Path, ...] = field(
         default_factory=default_devtools_port_candidates
     )
 
     # Identificação da extensão (detectada automaticamente pelo nome no manifest.json)
     target_extension_name: str = "Drive Private Video Downloader"
-    extension_id: Optional[str] = os.environ.get("CLASSROOM_EXTENSION_ID") or None
+    extension_id: Optional[str] = None
 
     # Concorrência e timeouts
     max_concurrent_downloads: int = 3
@@ -55,54 +63,138 @@ class Config:
     page_goto_timeout_ms: int = 60000
     poll_interval_ms: int = 1000
 
+    @classmethod
+    def from_json_file(cls, config_path: Path) -> "Config":
+        """Constrói uma instância de Config mesclando valores padrão com o arquivo JSON."""
+        defaults = cls()
+        if not config_path.exists():
+            raise FileNotFoundError(f"Arquivo de configuração não encontrado: {config_path}")
+
+        with config_path.open("r", encoding="utf-8") as f:
+            data: dict[str, Any] = json.load(f)
+
+        if not isinstance(data, dict):
+            raise ValueError(f"O conteúdo de {config_path} deve ser um objeto JSON válido.")
+
+        base_dir = config_path.parent
+
+        raw_candidates = data.get("devtools_port_candidates")
+        if raw_candidates:
+            candidates = tuple(resolve_config_path(p, base_dir) for p in raw_candidates)
+        else:
+            candidates = defaults.devtools_port_candidates
+
+        raw_ext_id = data.get("extension_id", defaults.extension_id)
+        extension_id = str(raw_ext_id).strip() if raw_ext_id else None
+
+        return cls(
+            extension_dir=resolve_config_path(
+                data.get("extension_dir", defaults.extension_dir), base_dir
+            ),
+            urls_file=resolve_config_path(
+                data.get("urls_file", defaults.urls_file), base_dir
+            ),
+            downloads_dir=resolve_config_path(
+                data.get("downloads_dir", defaults.downloads_dir), base_dir
+            ),
+            cdp_url=str(data.get("cdp_url", defaults.cdp_url)),
+            devtools_port_candidates=candidates,
+            target_extension_name=str(
+                data.get("target_extension_name", defaults.target_extension_name)
+            ),
+            extension_id=extension_id,
+            max_concurrent_downloads=int(
+                data.get("max_concurrent_downloads", defaults.max_concurrent_downloads)
+            ),
+            capture_timeout_sec=int(
+                data.get("capture_timeout_sec", defaults.capture_timeout_sec)
+            ),
+            reload_if_no_capture_sec=int(
+                data.get("reload_if_no_capture_sec", defaults.reload_if_no_capture_sec)
+            ),
+            download_timeout_sec=int(
+                data.get("download_timeout_sec", defaults.download_timeout_sec)
+            ),
+            page_goto_timeout_ms=int(
+                data.get("page_goto_timeout_ms", defaults.page_goto_timeout_ms)
+            ),
+            poll_interval_ms=int(
+                data.get("poll_interval_ms", defaults.poll_interval_ms)
+            ),
+        )
 
 def parse_args() -> Config:
-    defaults = Config()
+    # Primeiro estágio: identifica o caminho do arquivo de configuração
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG_FILE,
+    )
+    pre_args, _ = pre_parser.parse_known_args()
+    config_path = pre_args.config.expanduser().resolve()
+
+    base_config = Config.from_json_file(config_path)
+
+    # Segundo estágio: permite sobrescrever parâmetros pontuais via linha de comando
     parser = argparse.ArgumentParser(
         description="Automatiza o download de vídeos do Google Drive/Classroom usando a extensão no Chrome."
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=config_path,
+        help=f"Caminho para o arquivo config.json (padrão: {DEFAULT_CONFIG_FILE.name})",
     )
     parser.add_argument(
         "-u",
         "--urls",
         type=Path,
-        default=defaults.urls_file,
-        help=f"Arquivo .txt com uma URL por linha (padrão: {defaults.urls_file.name})",
+        default=base_config.urls_file,
+        help=f"Arquivo .txt com uma URL por linha (padrão: {base_config.urls_file.name})",
     )
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
-        default=defaults.downloads_dir,
-        help=f"Pasta onde os vídeos serão salvos (padrão: {defaults.downloads_dir})",
+        default=base_config.downloads_dir,
+        help=f"Pasta onde os vídeos serão salvos (padrão: {base_config.downloads_dir})",
     )
     parser.add_argument(
         "-c",
         "--concurrency",
         type=int,
-        default=defaults.max_concurrent_downloads,
+        default=base_config.max_concurrent_downloads,
         choices=[1, 2, 3],
-        help="Quantidade máxima de downloads simultâneos (1 a 3; padrão: 3)",
+        help=f"Quantidade máxima de downloads simultâneos (1 a 3; padrão: {base_config.max_concurrent_downloads})",
     )
     parser.add_argument(
         "--cdp-url",
-        default=defaults.cdp_url,
-        help=f"URL HTTP de fallback do DevTools caso DevToolsActivePort não exista (padrão: {defaults.cdp_url})",
+        default=base_config.cdp_url,
+        help=f"URL HTTP de fallback do DevTools caso DevToolsActivePort não exista (padrão: {base_config.cdp_url})",
     )
     parser.add_argument(
         "--extension-id",
-        default=defaults.extension_id,
+        default=base_config.extension_id,
         help="ID manual da extensão (opcional; normalmente detectado automaticamente)",
     )
     args = parser.parse_args()
 
     return Config(
+        extension_dir=base_config.extension_dir,
         urls_file=args.urls.expanduser().resolve(),
         downloads_dir=args.output.expanduser().resolve(),
-        max_concurrent_downloads=args.concurrency,
         cdp_url=args.cdp_url,
+        devtools_port_candidates=base_config.devtools_port_candidates,
+        target_extension_name=base_config.target_extension_name,
         extension_id=args.extension_id,
+        max_concurrent_downloads=args.concurrency,
+        capture_timeout_sec=base_config.capture_timeout_sec,
+        reload_if_no_capture_sec=base_config.reload_if_no_capture_sec,
+        download_timeout_sec=base_config.download_timeout_sec,
+        page_goto_timeout_ms=base_config.page_goto_timeout_ms,
+        poll_interval_ms=base_config.poll_interval_ms,
     )
-
 
 # ==============================================================================
 # ESTRUTURAS DE APOIO E LOG
@@ -236,6 +328,23 @@ def load_urls(urls_file: Path) -> list[str]:
         ]
 
 
+
+def sanitize_video_filename(raw_title: str) -> str:
+    """Replica a sanitização de nome de arquivo usada pelo background.js."""
+    title = re.sub(r'[\\/:*?"<>|]', "_", raw_title or "video")
+    title = re.sub(r"\s+", " ", title)
+    title = re.sub(r"^[\s.]+|[\s.]+$", "", title)
+    title = re.sub(r"\.mp4$", "", title, flags=re.IGNORECASE)
+    if len(title) > 200:
+        title = title[:200]
+    return f"{title}.mp4"
+
+
+def file_already_downloaded(downloads_dir: Path, filename: str) -> bool:
+    target = downloads_dir / filename
+    return target.is_file() and target.stat().st_size > 0
+
+
 def unique_target_path(directory: Path, filename: str) -> Path:
     candidate = directory / filename
     if not candidate.exists():
@@ -329,7 +438,8 @@ def send_extension_message(popup_page: Page, message: dict):
 
 def configure_extension(popup_page: Page) -> None:
     send_extension_message(popup_page, {"type": "setEnabled", "enabled": True, "tabId": 0})
-    send_extension_message(popup_page, {"type": "setAutoDownload", "enabled": True})
+    # Mantém auto-download desativado para o script decidir se pula arquivos já existentes
+    send_extension_message(popup_page, {"type": "setAutoDownload", "enabled": False})
     send_extension_message(popup_page, {"type": "clearHistory"})
 
 
@@ -363,6 +473,10 @@ def open_slot_page(
 
     def _on_download(download) -> None:
         try:
+            if file_already_downloaded(downloads_dir, download.suggested_filename):
+                download.cancel()
+                logger.log(f"[Slot {slot.idx}] [Pulado] Já existe: {download.suggested_filename}")
+                return
             target = unique_target_path(downloads_dir, download.suggested_filename)
             download.save_as(str(target))
             logger.log(f"[Slot {slot.idx}] [Salvo] {target}")
@@ -425,8 +539,15 @@ def process_capturing_slot(
         None,
     )
     if ready_rid:
-        send_extension_message(popup_page, {"type": "startDownload", "requestId": ready_rid})
         assigned_rids.add(ready_rid)
+        video_title = requests_map[ready_rid].get("videoTitle", "")
+        expected_filename = sanitize_video_filename(video_title)
+        if file_already_downloaded(config.downloads_dir, expected_filename):
+            logger.log(f"[Slot {slot.idx}] [Pulado] Arquivo já existe: {expected_filename}")
+            slot.reset()
+            return
+
+        send_extension_message(popup_page, {"type": "startDownload", "requestId": ready_rid})
         slot.start_download(ready_rid)
         return
 

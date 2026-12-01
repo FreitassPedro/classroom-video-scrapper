@@ -1,7 +1,7 @@
 // ============================================================================
 // CONFIGURAÇÕES E ESTADO GLOBAL DO SERVICE WORKER
 // ============================================================================
-const MAX_CONCURRENT_DOWNLOADS = 3;
+const MAX_CONCURRENT_DOWNLOADS = 6;
 const CAPTURE_URL_PREFIX = 'https://workspacevideo-pa.clients6.google.com';
 const DRIVE_URL_PREFIX = 'https://drive.google.com/';
 const STORAGE_KEY_REQUESTS = 'capturedRequests';
@@ -551,24 +551,25 @@ function handleCapturedResponse(tabId, requestId) {
         { requestId },
         (result) => {
             if (chrome.runtime.lastError || !result || !result.body) return;
+
             const entry = capturedRequests[requestId];
             if (!entry) return;
-
-            entry.responseBody = result.body;
-            entry.base64Encoded = result.base64Encoded;
 
             const parsed = parseVideoResponse(result.body);
             const mergedAndDone = mergeDuplicateRequest(requestId, parsed);
             if (mergedAndDone) return;
 
-            applyMetadataToRequest(capturedRequests[requestId], parsed);
+            const activeEntry = capturedRequests[requestId];
+            if (!activeEntry) return;
+
+            applyMetadataToRequest(activeEntry, parsed);
             persistState();
 
             if (autoDownloadEnabled && parsed.url && parsed.title) {
-                let targetId = requestId;
-                if (!capturedRequests[targetId]) {
-                    targetId = findDuplicateRequest(parsed.title, parsed.url, null);
-                }
+                const targetId = capturedRequests[requestId]
+                    ? requestId
+                    : findDuplicateRequest(parsed.title, parsed.url, null);
+
                 if (targetId && capturedRequests[targetId]) {
                     triggerDownloadForRequest(targetId);
                 }
