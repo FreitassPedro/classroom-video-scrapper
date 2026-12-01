@@ -112,7 +112,7 @@ class DownloadSlot:
     """Representa uma aba do navegador dedicada a capturar e baixar um vídeo."""
 
     idx: int
-    page: Page
+    page: Optional[Page] = None
     state: str = "idle"  # idle | capturing | downloading
     url_idx: Optional[int] = None
     url: Optional[str] = None
@@ -142,7 +142,17 @@ class DownloadSlot:
         self.state = "downloading"
         self.dl_start = time.time()
 
+    def close_page(self) -> None:
+        if self.page is None:
+            return
+        try:
+            self.page.close()
+        except Exception:
+            pass
+        self.page = None
+
     def reset(self) -> None:
+        self.close_page()
         self.state = "idle"
         self.url_idx = None
         self.url = None
@@ -322,49 +332,50 @@ def ensure_google_login(page: Page, logger: ConsoleProgressLogger, prefix: str =
 # ==============================================================================
 # GERENCIAMENTO DOS SLOTS DE DOWNLOAD
 # ==============================================================================
-def create_slots(
+def create_slots(count: int) -> list[DownloadSlot]:
+    return [DownloadSlot(idx=idx + 1) for idx in range(count)]
+
+
+def open_slot_page(
+    slot: DownloadSlot,
     context: BrowserContext,
-    count: int,
     downloads_dir: Path,
     logger: ConsoleProgressLogger,
-) -> list[DownloadSlot]:
-    slots: list[DownloadSlot] = []
-    for idx in range(count):
-        page = context.new_page()
-        slot = DownloadSlot(idx=idx + 1, page=page)
+) -> Page:
+    slot.close_page()
+    page = context.new_page()
 
-        def make_download_handler(target_slot: DownloadSlot):
-            def _on_download(download) -> None:
-                try:
-                    target = unique_target_path(downloads_dir, download.suggested_filename)
-                    download.save_as(str(target))
-                    logger.log(f"[Slot {target_slot.idx}] [Salvo] {target}")
-                except Exception as exc:
-                    target_slot.save_error = str(exc)
-                    logger.log(f"[Slot {target_slot.idx}] [Erro ao salvar] {exc}")
-                finally:
-                    target_slot.saved = True
+    def _on_download(download) -> None:
+        try:
+            target = unique_target_path(downloads_dir, download.suggested_filename)
+            download.save_as(str(target))
+            logger.log(f"[Slot {slot.idx}] [Salvo] {target}")
+        except Exception as exc:
+            slot.save_error = str(exc)
+            logger.log(f"[Slot {slot.idx}] [Erro ao salvar] {exc}")
+        finally:
+            slot.saved = True
 
-            return _on_download
-
-        page.on("download", make_download_handler(slot))
-        page.on("dialog", lambda dialog: dialog.accept())
-        slots.append(slot)
-    return slots
+    page.on("download", _on_download)
+    page.on("dialog", lambda dialog: dialog.accept())
+    slot.page = page
+    return page
 
 
 def assign_next_url(
     slot: DownloadSlot,
+    context: BrowserContext,
     url_idx: int,
     url: str,
     total_urls: int,
     config: Config,
     logger: ConsoleProgressLogger,
 ) -> None:
+    page = open_slot_page(slot, context, config.downloads_dir, logger)
     slot.start_capture(url_idx, url)
     logger.log(f"[Slot {slot.idx}] [{url_idx + 1}/{total_urls}] {url}")
-    slot.page.goto(url, wait_until="domcontentloaded", timeout=config.page_goto_timeout_ms)
-    ensure_google_login(slot.page, logger, prefix=f"[Slot {slot.idx}]")
+    page.goto(url, wait_until="domcontentloaded", timeout=config.page_goto_timeout_ms)
+    ensure_google_login(page, logger, prefix=f"[Slot {slot.idx}]")
 
 
 def process_capturing_slot(
@@ -444,18 +455,26 @@ def process_downloading_slot(
 
 def run_download_queue(
     slots: list[DownloadSlot],
+    context: BrowserContext,
     urls: list[str],
     popup_page: Page,
     config: Config,
     logger: ConsoleProgressLogger,
 ) -> None:
     # Garante login no Google Drive antes de iniciar os downloads paralelos
-    slots[0].page.goto(
-        "https://drive.google.com/",
-        wait_until="domcontentloaded",
-        timeout=config.page_goto_timeout_ms,
-    )
-    ensure_google_login(slots[0].page, logger)
+    login_page = context.new_page()
+    try:
+        login_page.goto(
+            "https://drive.google.com/",
+            wait_until="domcontentloaded",
+            timeout=config.page_goto_timeout_ms,
+        )
+        ensure_google_login(login_page, logger)
+    finally:
+        try:
+            login_page.close()
+        except Exception:
+            pass
 
     next_url_idx = 0
     assigned_rids: set[str] = set()
@@ -466,7 +485,9 @@ def run_download_queue(
         if not capturing_now and next_url_idx < len(urls):
             idle_slot = next((s for s in slots if s.state == "idle"), None)
             if idle_slot is not None:
-                assign_next_url(idle_slot, next_url_idx, urls[next_url_idx], len(urls), config, logger)
+                assign_next_url(
+                    idle_slot, context, next_url_idx, urls[next_url_idx], len(urls), config, logger
+                )
                 next_url_idx += 1
 
         prog_resp = send_extension_message(popup_page, {"type": "getProgress"}) or {}
@@ -531,16 +552,13 @@ def main() -> None:
 
         logger = ConsoleProgressLogger()
         num_slots = min(config.max_concurrent_downloads, len(urls))
-        slots = create_slots(context, num_slots, config.downloads_dir, logger)
+        slots = create_slots(num_slots)
 
         try:
-            run_download_queue(slots, urls, popup_page, config, logger)
+            run_download_queue(slots, context, urls, popup_page, config, logger)
         finally:
             for slot in slots:
-                try:
-                    slot.page.close()
-                except Exception:
-                    pass
+                slot.close_page()
             try:
                 popup_page.close()
             except Exception:
