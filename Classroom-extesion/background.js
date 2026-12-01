@@ -582,8 +582,8 @@ chrome.debugger.onEvent.addListener((debuggeeId, method, params) => {
 });
 
 function chunkedDownloadFn(url, videoTitle, requestId) {
-    const CHUNK_SIZE = 512 * 1024;
-    const CONCURRENCY = 24;
+    const CHUNK_SIZE = 2 * 1024 * 1024;
+    const CONCURRENCY = 8;
     const MAX_RETRIES = 4;
     const MIN_RELIABLE_SIZE = 256 * 1024;
     const STREAMING_MAX_RETRIES = 3;
