@@ -121,6 +121,8 @@ class DownloadSlot:
     rid: Optional[str] = None
     dl_start: float = 0.0
     percent: int = 0
+    completed_bytes: int = 0
+    total_bytes: int = 0
     status: Optional[str] = None
     saved: bool = False
     save_error: Optional[str] = None
@@ -135,6 +137,8 @@ class DownloadSlot:
         self.saved = False
         self.save_error = None
         self.percent = 0
+        self.completed_bytes = 0
+        self.total_bytes = 0
         self.status = "capturing"
 
     def start_download(self, request_id: str) -> None:
@@ -158,10 +162,16 @@ class DownloadSlot:
         self.url = None
         self.rid = None
         self.percent = 0
+        self.completed_bytes = 0
+        self.total_bytes = 0
         self.status = None
         self.saved = False
         self.save_error = None
         self.reloaded = False
+
+
+def format_mb(num_bytes: int) -> str:
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
 
 
 class ConsoleProgressLogger:
@@ -185,7 +195,13 @@ class ConsoleProgressLogger:
             if slot.state == "capturing":
                 active_parts.append(f"{label}: capturando")
             elif slot.state == "downloading":
-                active_parts.append(f"{label}: {slot.percent}%")
+                if slot.total_bytes > 0:
+                    size_info = f" ({format_mb(slot.completed_bytes)} / {format_mb(slot.total_bytes)})"
+                elif slot.completed_bytes > 0:
+                    size_info = f" ({format_mb(slot.completed_bytes)})"
+                else:
+                    size_info = ""
+                active_parts.append(f"{label}: {slot.percent}%{size_info}")
 
         if not active_parts:
             return
@@ -435,6 +451,8 @@ def process_downloading_slot(
     status = info.get("status")
     slot.status = status or "downloading"
     slot.percent = info.get("percent", slot.percent)
+    slot.completed_bytes = info.get("completed") or slot.completed_bytes
+    slot.total_bytes = info.get("total") or slot.total_bytes
 
     if status in ("completed", "error", "cancelled"):
         if status == "completed":
@@ -442,7 +460,8 @@ def process_downloading_slot(
             while not slot.saved and (time.time() - save_wait) < 5:
                 slot.page.wait_for_timeout(200)
             url_num = (slot.url_idx + 1) if slot.url_idx is not None else "?"
-            logger.log(f"[Slot {slot.idx}] [{url_num}/{total_urls}] Concluído (100%).")
+            total_info = f" - {format_mb(slot.total_bytes)}" if slot.total_bytes > 0 else ""
+            logger.log(f"[Slot {slot.idx}] [{url_num}/{total_urls}] Concluído (100%{total_info}).")
         elif status == "error":
             logger.log(f"[Slot {slot.idx}] [Erro no download] {info.get('error')}")
         elif status == "cancelled":
