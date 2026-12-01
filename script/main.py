@@ -1,18 +1,46 @@
 import time
 from playwright.sync_api import BrowserContext, sync_playwright
-from browser_utils import close_slot, ext_msg, find_extension_id, resolve_cdp_endpoint, wait_google_login
+from browser_utils import (
+    close_slot,
+    ext_msg,
+    find_extension_id,
+    open_tracked_page,
+    resolve_cdp_endpoint,
+    wait_google_login,
+)
 from config import load_config
-from file_utils import already_downloaded, load_urls, sanitize_filename, unique_path
+from file_utils import (
+    index_downloaded_files,
+    is_already_downloaded,
+    load_url_cache,
+    load_urls,
+    normalize_key,
+    sanitize_filename,
+    save_url_cache,
+    unique_path,
+)
 
 
 def main() -> None:
     cfg = load_config()
-    urls = load_urls(cfg.urls_file)
-    if not urls:
+    all_urls = load_urls(cfg.urls_file)
+    if not all_urls:
         print("Nenhuma URL encontrada.")
         return
 
     cfg.downloads_dir.mkdir(parents=True, exist_ok=True)
+    indexed_keys = index_downloaded_files(cfg.downloads_dir)
+    cache_path = cfg.downloads_dir / ".downloaded_urls.json"
+    url_cache = load_url_cache(cache_path, indexed_keys)
+
+    urls = [u for u in all_urls if u not in url_cache]
+    skipped_from_cache = len(all_urls) - len(urls)
+    if skipped_from_cache > 0:
+        print(f"[Cache] {skipped_from_cache} URL(s) já baixada(s) pulada(s) instantaneamente.", flush=True)
+
+    if not urls:
+        print("Todos os vídeos da lista já foram baixados.")
+        return
 
     with sync_playwright() as pw:
         browser = pw.chromium.connect_over_cdp(resolve_cdp_endpoint(cfg))
@@ -38,8 +66,19 @@ def main() -> None:
             login_page.close()
 
         slots = [
-            {"idx": i + 1, "page": None, "state": "idle", "url_idx": None, "rid": None,
-             "start_wait": 0.0, "dl_start": 0.0, "reloaded": False, "saved": False, "skipped": False}
+            {
+                "idx": i + 1,
+                "page": None,
+                "tab_id": None,
+                "state": "idle",
+                "url_idx": None,
+                "rid": None,
+                "start_wait": 0.0,
+                "dl_start": 0.0,
+                "reloaded": False,
+                "saved": False,
+                "skipped": False,
+            }
             for i in range(min(cfg.max_concurrent_downloads, len(urls)))
         ]
         next_idx = 0
@@ -55,35 +94,54 @@ def main() -> None:
 
         try:
             while next_idx < len(urls) or any(s["state"] != "idle" for s in slots):
-                if next_idx < len(urls) and not any(s["state"] == "capturing" for s in slots):
+                # Preenche todos os slots ociosos simultaneamente (captura paralela)
+                while next_idx < len(urls):
                     idle = next((s for s in slots if s["state"] == "idle"), None)
-                    if idle:
-                        page = context.new_page()
+                    if not idle:
+                        break
 
-                        def make_dl_handler(s: dict):
-                            def _on_download(download) -> None:
-                                try:
-                                    if already_downloaded(cfg.downloads_dir, download.suggested_filename):
-                                        s["skipped"] = True
-                                        download.cancel()
-                                        log(f"[Slot {s['idx']}] [Pulado] Já existe: {download.suggested_filename}")
-                                        return
-                                    target = unique_path(cfg.downloads_dir, download.suggested_filename)
-                                    download.save_as(str(target))
-                                    log(f"[Slot {s['idx']}] [Salvo] {target.name}")
-                                except Exception as exc:
-                                    log(f"[Slot {s['idx']}] [Erro ao salvar] {exc}")
-                                finally:
-                                    s["saved"] = True
-                            return _on_download
+                    current_url = urls[next_idx]
+                    page, tab_id = open_tracked_page(context, popup)
 
-                        page.on("download", make_dl_handler(idle))
-                        page.on("dialog", lambda d: d.accept())
-                        idle.update(page=page, state="capturing", url_idx=next_idx, start_wait=time.time(), reloaded=False, saved=False, skipped=False)
-                        log(f"[Slot {idle['idx']}] [{next_idx + 1}/{len(urls)}] {urls[next_idx]}")
-                        page.goto(urls[next_idx], wait_until="domcontentloaded", timeout=cfg.page_goto_timeout_ms)
-                        wait_google_login(page, f"[Slot {idle['idx']}] ")
-                        next_idx += 1
+                    def make_dl_handler(s: dict, target_url: str):
+                        def _on_download(download) -> None:
+                            try:
+                                fname = download.suggested_filename
+                                if is_already_downloaded(fname, indexed_keys):
+                                    s["skipped"] = True
+                                    url_cache[target_url] = fname
+                                    save_url_cache(cache_path, url_cache)
+                                    download.cancel()
+                                    log(f"[Slot {s['idx']}] [Pulado] Já existe: {fname}")
+                                    return
+                                target = unique_path(cfg.downloads_dir, fname)
+                                download.save_as(str(target))
+                                indexed_keys.add(normalize_key(target.name))
+                                url_cache[target_url] = target.name
+                                save_url_cache(cache_path, url_cache)
+                                log(f"[Slot {s['idx']}] [Salvo] {target.name}")
+                            except Exception as exc:
+                                log(f"[Slot {s['idx']}] [Erro ao salvar] {exc}")
+                            finally:
+                                s["saved"] = True
+                        return _on_download
+
+                    page.on("download", make_dl_handler(idle, current_url))
+                    page.on("dialog", lambda d: d.accept())
+                    idle.update(
+                        page=page,
+                        tab_id=tab_id,
+                        state="capturing",
+                        url_idx=next_idx,
+                        start_wait=time.time(),
+                        reloaded=False,
+                        saved=False,
+                        skipped=False,
+                    )
+                    log(f"[Slot {idle['idx']}] [{next_idx + 1}/{len(urls)}] {current_url}")
+                    page.goto(current_url, wait_until="domcontentloaded", timeout=cfg.page_goto_timeout_ms)
+                    wait_google_login(page, f"[Slot {idle['idx']}] ")
+                    next_idx += 1
 
                 progress_map = (ext_msg(popup, {"type": "getProgress"}) or {}).get("progress") or {}
                 requests_map = (ext_msg(popup, {"type": "getRequests"}) or {}).get("requests") or {}
@@ -92,14 +150,24 @@ def main() -> None:
                 for s in slots:
                     if s["state"] == "capturing":
                         ready_rid = next(
-                            (r for r, req in requests_map.items()
-                             if r not in assigned_rids and req.get("lastItagUrl") and req.get("videoTitle")),
+                            (
+                                r
+                                for r, req in requests_map.items()
+                                if r not in assigned_rids
+                                and req.get("lastItagUrl")
+                                and req.get("videoTitle")
+                                and (s["tab_id"] is None or req.get("tabId") == s["tab_id"])
+                            ),
                             None,
                         )
                         if ready_rid:
                             assigned_rids.add(ready_rid)
+                            current_url = urls[s["url_idx"]]
                             expected_file = sanitize_filename(requests_map[ready_rid]["videoTitle"])
-                            if already_downloaded(cfg.downloads_dir, expected_file):
+
+                            if is_already_downloaded(expected_file, indexed_keys):
+                                url_cache[current_url] = expected_file
+                                save_url_cache(cache_path, url_cache)
                                 log(f"[Slot {s['idx']}] [Pulado] Já existe: {expected_file}")
                                 close_slot(s)
                                 continue

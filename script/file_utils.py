@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import re
 import unicodedata
@@ -30,27 +31,47 @@ def sanitize_filename(raw_title: str) -> str:
     return f"{(title[:200].rstrip(' .') or 'video')}.mp4"
 
 
-def already_downloaded(downloads_dir: Path, filename: str) -> bool:
+def index_downloaded_files(downloads_dir: Path) -> set[str]:
+    """Cria um índice em memória com as chaves normalizadas de todos os vídeos válidos."""
+    keys: set[str] = set()
     if not downloads_dir.is_dir():
-        return False
-
-    direct = downloads_dir / filename
-    if direct.is_file() and direct.stat().st_size >= MIN_VALID_BYTES:
-        return True
-
-    expected = normalize_key(filename)
-    if not expected:
-        return False
+        return keys
 
     for entry in downloads_dir.rglob("*"):
         if not entry.is_file() or entry.suffix.lower() not in VIDEO_EXTENSIONS:
             continue
         try:
-            if entry.stat().st_size >= MIN_VALID_BYTES and normalize_key(entry.name) == expected:
-                return True
+            if entry.stat().st_size >= MIN_VALID_BYTES:
+                key = normalize_key(entry.name)
+                if key:
+                    keys.add(key)
         except OSError:
             continue
-    return False
+    return keys
+
+
+def is_already_downloaded(filename: str, indexed_keys: set[str]) -> bool:
+    key = normalize_key(filename)
+    return bool(key) and key in indexed_keys
+
+
+def load_url_cache(cache_path: Path, indexed_keys: set[str]) -> dict[str, str]:
+    """Carrega o mapeamento {url: filename} validando se o arquivo continua no índice."""
+    if not cache_path.is_file():
+        return {}
+    try:
+        raw: dict[str, str] = json.loads(cache_path.read_text(encoding="utf-8"))
+        return {
+            url: fname
+            for url, fname in raw.items()
+            if is_already_downloaded(fname, indexed_keys)
+        }
+    except Exception:
+        return {}
+
+
+def save_url_cache(cache_path: Path, cache: dict[str, str]) -> None:
+    cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def unique_path(directory: Path, filename: str) -> Path:

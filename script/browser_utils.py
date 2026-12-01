@@ -32,6 +32,15 @@ def ext_msg(popup: Page, msg: dict) -> Any:
     )
 
 
+def open_tracked_page(context: BrowserContext, popup: Page) -> tuple[Page, Optional[int]]:
+    """Abre uma nova aba e retorna a instância Page junto com seu tabId interno do Chrome."""
+    before_ids = set(popup.evaluate("async () => (await chrome.tabs.query({})).map(t => t.id)"))
+    page = context.new_page()
+    after_ids = set(popup.evaluate("async () => (await chrome.tabs.query({})).map(t => t.id)"))
+    diff = after_ids - before_ids
+    return page, next(iter(diff), None)
+
+
 def wait_google_login(page: Page, prefix: str = "") -> None:
     if "accounts.google.com" in page.url:
         print(f"{prefix}Faça login na conta Google no Chrome para continuar...", flush=True)
@@ -45,4 +54,13 @@ def close_slot(slot: dict) -> None:
             slot["page"].close()
         except Exception:
             pass
-    slot.update(page=None, state="idle", url_idx=None, rid=None, reloaded=False, saved=False, skipped=False)
+    slot.update(
+        page=None,
+        tab_id=None,
+        state="idle",
+        url_idx=None,
+        rid=None,
+        reloaded=False,
+        saved=False,
+        skipped=False,
+    )
